@@ -1,0 +1,17 @@
+# Python cache and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local application data and preferences
+*.db
+*.db-shm
+*.db-wal
+theme.txt
+
+# Local configuration and build output
+.env
+.env.*
+dist/
+build/

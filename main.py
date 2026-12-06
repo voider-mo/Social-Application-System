@@ -1,0 +1,666 @@
+import sys
+import os
+import sqlite3
+import subprocess
+import time
+import threading
+import queue
+from utils import resource_path
+from database import (
+    end_usage_session,
+    get_usage_stats as fetch_usage_stats,
+    initialize_database,
+    recover_open_usage_sessions,
+    start_usage_session,
+    update_usage_heartbeat,
+)
+
+# ==================== WEBVIEW PROCESS ====================
+if len(sys.argv) > 1 and sys.argv[1] == "--webview":
+    import webview
+
+    title, url = sys.argv[2], sys.argv[3]
+    webview_window = webview.create_window(
+        title,
+        url,
+        maximized=True,
+        resizable=True,
+        background_color="#FFFFFF",
+        zoomable=True
+    )
+
+    webview_window.events.shown += lambda: webview_window.maximize()
+    webview.start()
+    sys.exit()
+
+# ==================== IMPORTS ====================
+import customtkinter
+from PIL import Image
+
+# ==================== DATABASE ====================
+try:
+    initialize_database()
+    recover_open_usage_sessions()
+except sqlite3.Error as e:
+    from tkinter import messagebox
+
+    messagebox.showerror("Database Error", f"Could not prepare the database:\n{e}")
+    raise SystemExit(1)
+
+def start_usage(app_name):
+    if current_user_id is None:
+        return None
+
+    try:
+        return start_usage_session(current_user_id, app_name)
+    except sqlite3.Error as e:
+        print(f"Could not start usage session: {e}")
+        return None
+
+def end_usage(session_id, start_timestamp):
+    if session_id is None:
+        return
+
+    try:
+        end_usage_session(session_id, start_timestamp)
+    except sqlite3.Error as e:
+        print(f"Could not finish usage session: {e}")
+
+# ==================== USER DATA ====================
+current_user = next((a[7:] for a in sys.argv[1:] if a.startswith("--user=")), None)
+current_user_id = next((int(a.split("=", 1)[1]) for a in sys.argv[1:] if a.startswith("--user-id=")), None)
+
+# ==================== WINDOW SETTINGS ====================
+WIN_W, WIN_H = 1500, 1000
+TITLE_H = 30
+SIDEBAR_W = 200
+BTN_H = 52
+BTN_PAD = 4
+BG_SIZE = 800
+IMG_DIR = "for webview image"
+
+THEMES = {
+    "light": {
+        "background": "#FFFFFF",
+        "panel": "#FFFFFF",
+        "button": "#FFFFFF",
+        "hover": "#E7E7E7",
+        "text": "#111111",
+        "accent": "#2f4f4f",
+        "accent_hover": "#1f3636",
+        "scrollbar": "#D5D5D5",
+    },
+    "dark": {
+        "background": "#181818",
+        "panel": "#222222",
+        "button": "#2B2B2B",
+        "hover": "#3B3B3B",
+        "text": "#F3F3F3",
+        "accent": "#466B6B",
+        "accent_hover": "#365555",
+        "scrollbar": "#555555",
+    },
+}
+
+if getattr(sys, "frozen", False):
+    THEME_PATH = os.path.join(os.path.dirname(sys.executable), "theme.txt")
+else:
+    THEME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "theme.txt")
+
+try:
+    saved_theme = open(THEME_PATH, encoding="utf-8").read().strip().lower()
+except OSError:
+    saved_theme = "light"
+current_theme = saved_theme if saved_theme in THEMES else "light"
+
+customtkinter.set_appearance_mode(current_theme.capitalize())
+customtkinter.set_default_color_theme("green")
+
+# ==================== WEBVIEW VARIABLES ====================
+running_apps = {}
+shutting_down = False
+shutdown_attempts = 0
+application_buttons = []
+stats_windows = []
+
+# ==================== MAIN WINDOW ====================
+window = customtkinter.CTk()
+window.title("Social-Application-System")
+window.resizable(True, True)
+window.configure(fg_color=THEMES[current_theme]["background"])
+
+scale = window.winfo_fpixels("1i") / 96
+screen_w = window.winfo_screenwidth()
+screen_h = window.winfo_screenheight()
+k = min(1.0, (screen_w / scale - 20) / WIN_W, (screen_h / scale - 90) / WIN_H)
+
+def S(v):
+    return max(1, round(v * k))
+
+window.minsize(S(900), S(620))
+
+WIN_W, WIN_H = S(WIN_W), S(WIN_H)
+SIDEBAR_W = S(SIDEBAR_W)
+BTN_H = S(BTN_H)
+BTN_PAD = S(BTN_PAD)
+BG_SIZE = S(BG_SIZE)
+
+win_x = max(0, int((screen_w - WIN_W * scale) // 2))
+win_y = max(0, int((screen_h - WIN_H * scale) // 2) - 20)
+window.geometry(f"{WIN_W}x{WIN_H}+{win_x}+{win_y}")
+
+# ==================== ICON ====================
+def set_icon():
+    try:
+        window.iconbitmap(resource_path(f"{IMG_DIR}/cat.ico"))
+    except Exception:
+        pass
+
+# ==================== IMAGE ====================
+def make_logo(filename, size):
+    size = (S(size[0]), S(size[1]))
+    return customtkinter.CTkImage(
+        light_image=Image.open(resource_path(f"{IMG_DIR}/{filename}")).convert("RGBA"),
+        size=size
+    )
+
+# ==================== BUTTON ANIMATION ====================
+def animate_press(btn):
+    btn.pack_configure(pady=(BTN_PAD + 4, max(0, BTN_PAD - 4)))
+    window.after(120, lambda: btn.pack_configure(pady=BTN_PAD))
+
+
+def apply_theme(save_preference=False):
+    global current_theme
+    colors = THEMES[current_theme]
+    customtkinter.set_appearance_mode(current_theme.capitalize())
+
+    window.configure(fg_color=colors["background"])
+    title_bar.configure(fg_color=colors["panel"])
+    title_label.configure(text_color=colors["text"])
+    sidebar.configure(fg_color=colors["panel"], border_color=colors["panel"])
+    sidebar_items.configure(
+        fg_color=colors["panel"],
+        scrollbar_button_color=colors["scrollbar"],
+        scrollbar_button_hover_color=colors["hover"],
+    )
+    content.configure(fg_color=colors["background"])
+    welcome_label.configure(
+        text_color=colors["text"],
+        bg_color=colors["background"],
+    )
+    sidebar_title.configure(text_color=colors["text"])
+
+    for button, app_name in application_buttons:
+        button_color = colors["button"]
+        hover_color = colors["hover"]
+        if current_theme == "dark" and app_name == "TikTok":
+            button_color = "#FFFFFF"
+            hover_color = "#E7E7E7"
+        button.configure(fg_color=button_color, hover_color=hover_color)
+
+    usage_stats_button.configure(
+        fg_color=colors["accent"],
+        hover_color=colors["accent_hover"],
+        text_color="#FFFFFF",
+    )
+    theme_button.configure(
+        text="Light Mode" if current_theme == "dark" else "Dark Mode",
+        fg_color=colors["accent"],
+        hover_color=colors["accent_hover"],
+        text_color="#FFFFFF",
+    )
+
+    for stats_window in list(stats_windows):
+        if not stats_window.winfo_exists():
+            stats_windows.remove(stats_window)
+            continue
+        stats_window.configure(fg_color=colors["background"])
+        for widget in stats_window.winfo_children():
+            if isinstance(widget, customtkinter.CTkLabel):
+                widget.configure(text_color=colors["text"], fg_color="transparent")
+
+    if save_preference:
+        try:
+            with open(THEME_PATH, "w", encoding="utf-8") as theme_file:
+                theme_file.write(current_theme)
+        except OSError:
+            pass
+
+
+def toggle_theme():
+    global current_theme
+    current_theme = "dark" if current_theme == "light" else "light"
+    apply_theme(save_preference=True)
+
+# ==================== USAGE TRACKING ====================
+def get_user32():
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_int
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_int
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_int
+    user32.PostMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    user32.PostMessageW.restype = ctypes.c_int
+    return user32
+
+
+def get_window_handle(process_id):
+    if sys.platform != "win32":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = get_user32()
+    found_handle = None
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+    def visit_window(handle, _):
+        nonlocal found_handle
+        window_process_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(
+            handle, ctypes.byref(window_process_id)
+        )
+        if window_process_id.value == process_id and user32.IsWindowVisible(handle):
+            found_handle = handle
+            return False
+        return True
+
+    callback = callback_type(visit_window)
+    user32.EnumWindows(callback, 0)
+    return found_handle
+
+
+def restore_application_window(app_name, attempt=0):
+    app = running_apps.get(app_name)
+    if app is None or app["process"].poll() is not None:
+        return
+
+    handle = get_window_handle(app["process"].pid)
+    if handle is None:
+        if attempt < 10:
+            window.after(
+                200,
+                lambda: restore_application_window(app_name, attempt + 1)
+            )
+        return
+
+    user32 = get_user32()
+    if user32.IsIconic(handle):
+        user32.ShowWindow(handle, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(handle)
+
+
+def close_application_window(process_id):
+    handle = get_window_handle(process_id)
+    if handle is None:
+        return False
+
+    user32 = get_user32()
+    return bool(user32.PostMessageW(handle, 0x0010, 0, 0))  # WM_CLOSE
+
+
+def finish_application(app_name, process):
+    app = running_apps.get(app_name)
+    if app is None or app["process"] is not process:
+        return
+
+    session = app["session"]
+    if session is not None:
+        end_usage(*session)
+    running_apps.pop(app_name, None)
+
+
+def check_webview(app_name, process):
+    app = running_apps.get(app_name)
+    if app is None or app["process"] is not process:
+        return
+
+    if process.poll() is not None:
+        finish_application(app_name, process)
+        return
+
+    session = app["session"]
+    if session is not None and time.monotonic() - app["last_heartbeat"] >= 30:
+        try:
+            update_usage_heartbeat(*session)
+        except sqlite3.Error as e:
+            print(f"Could not update usage heartbeat: {e}")
+        app["last_heartbeat"] = time.monotonic()
+
+    window.after(500, lambda: check_webview(app_name, process))
+
+def format_duration(seconds):
+    seconds = int(seconds or 0)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours}h {minutes}m {seconds}s"
+
+def get_usage_stats():
+    return fetch_usage_stats(current_user_id)
+
+def show_usage_stats():
+    stats_window = customtkinter.CTkToplevel(window)
+    stats_window.title("Usage Statistics")
+    stats_window.geometry("520x460")
+    stats_window.resizable(False, False)
+    stats_window.transient(window)
+    stats_windows.append(stats_window)
+
+    def close_stats_window():
+        if stats_window in stats_windows:
+            stats_windows.remove(stats_window)
+        stats_window.destroy()
+
+    stats_window.protocol("WM_DELETE_WINDOW", close_stats_window)
+
+    customtkinter.CTkLabel(
+        stats_window,
+        text="Loading statistics...",
+        font=("Arial", 18, "bold")
+    ).pack(pady=30)
+
+    result_queue = queue.Queue()
+
+    def load_stats():
+        try:
+            result_queue.put((True, get_usage_stats()))
+        except sqlite3.Error as e:
+            result_queue.put((False, str(e)))
+
+    def display_stats():
+        if not stats_window.winfo_exists():
+            return
+
+        try:
+            success, result = result_queue.get_nowait()
+        except queue.Empty:
+            stats_window.after(100, display_stats)
+            return
+
+        for widget in stats_window.winfo_children():
+            widget.destroy()
+
+        if not success:
+            customtkinter.CTkLabel(
+                stats_window,
+                text=f"Database is busy. Close DB Browser and try again.\n\n{result}",
+                font=("Arial", 14),
+                wraplength=470
+            ).pack(padx=20, pady=30)
+            return
+
+        rows, total_seconds, sessions_count = result
+        customtkinter.CTkLabel(
+            stats_window,
+            text="Usage Statistics",
+            font=("Arial", 24, "bold")
+        ).pack(pady=(20, 10))
+
+        most_used = rows[0][0] if rows else "No usage recorded yet"
+        overview = (
+            f"Most used app: {most_used}\n"
+            f"Total usage: {format_duration(total_seconds)}\n"
+            f"Total sessions: {sessions_count}"
+        )
+
+        customtkinter.CTkLabel(
+            stats_window,
+            text=overview,
+            font=("Arial", 16),
+            justify="left"
+        ).pack(pady=10, padx=20, anchor="w")
+
+        details = "\n".join(
+            f"{name}: {format_duration(seconds)} | {count} sessions"
+            for name, seconds, count in rows
+        ) or "Open an app to start collecting usage data."
+
+        customtkinter.CTkLabel(
+            stats_window,
+            text=details,
+            font=("Arial", 14),
+            justify="left",
+            wraplength=470
+        ).pack(pady=10, padx=20, anchor="w")
+
+        apply_theme()
+
+    threading.Thread(target=load_stats, daemon=True).start()
+    stats_window.after(100, display_stats)
+
+# ==================== OPEN WEBSITE ====================
+def open_site(title, url):
+    existing_app = running_apps.get(title)
+    if existing_app is not None:
+        if existing_app["process"].poll() is None:
+            restore_application_window(title)
+            return
+        finish_application(title, existing_app["process"])
+
+    args = ["--webview", title, url]
+
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable] + args
+    else:
+        cmd = [sys.executable, __file__] + args
+
+    try:
+        process = subprocess.Popen(cmd)
+        running_apps[title] = {
+            "process": process,
+            "session": start_usage(title),
+            "last_heartbeat": time.monotonic(),
+        }
+        check_webview(title, process)
+    except Exception as e:
+        from tkinter import messagebox
+
+        messagebox.showerror("Application Error", f"Could not open {title}:\n{e}")
+
+# ==================== CLOSE APPLICATION ====================
+def on_close():
+    global shutting_down
+    if shutting_down:
+        return
+    shutting_down = True
+
+    for app in running_apps.values():
+        close_application_window(app["process"].pid)
+
+    finish_shutdown()
+
+
+def finish_shutdown():
+    global shutdown_attempts
+
+    live_apps = [
+        (app_name, app["process"])
+        for app_name, app in running_apps.items()
+        if app["process"].poll() is None
+    ]
+    if not live_apps:
+        for app_name, app in list(running_apps.items()):
+            finish_application(app_name, app["process"])
+        window.destroy()
+        return
+
+    shutdown_attempts += 1
+    if shutdown_attempts >= 100:
+        for app_name, process in live_apps:
+            process.terminate()
+            finish_application(app_name, process)
+        window.destroy()
+        return
+
+    for _, process in live_apps:
+        close_application_window(process.pid)
+    window.after(100, finish_shutdown)
+
+# ==================== BUTTON CREATION ====================
+def make_button(logo, title, url):
+    btn = customtkinter.CTkButton(
+        sidebar_items,
+        image=logo,
+        text="",
+        width=SIDEBAR_W - S(30),
+        height=BTN_H,
+        cursor="hand2",
+        corner_radius=50,
+        fg_color=THEMES[current_theme]["button"],
+        hover_color=THEMES[current_theme]["hover"]
+    )
+    btn.pack(side="top", pady=BTN_PAD)
+    btn.configure(command=lambda: (animate_press(btn), open_site(title, url)))
+    application_buttons.append((btn, title))
+
+# ==================== WINDOW EVENTS ====================
+window.protocol("WM_DELETE_WINDOW", on_close)
+window.after(250, set_icon)
+
+# ==================== TITLE BAR ====================
+title_bar = customtkinter.CTkFrame(
+    window,
+    height=TITLE_H,
+    fg_color=THEMES[current_theme]["panel"],
+    corner_radius=0
+)
+title_bar.pack(side="top", fill="x")
+title_bar.pack_propagate(False)
+
+title_label = customtkinter.CTkLabel(
+    title_bar,
+    text="Social-Application-System",
+    font=("Courier", S(30), "bold"),
+    text_color=THEMES[current_theme]["text"],
+)
+title_label.place(relx=0.5, rely=0.5, anchor="center")
+
+# ==================== SIDEBAR ====================
+sidebar = customtkinter.CTkFrame(
+    window,
+    fg_color=THEMES[current_theme]["panel"],
+    width=SIDEBAR_W,
+    border_width=2,
+    border_color=THEMES[current_theme]["panel"]
+)
+sidebar.pack(side="left", fill="y")
+sidebar.pack_propagate(False)
+
+# ==================== CONTENT ====================
+content = customtkinter.CTkFrame(
+    window,
+    fg_color=THEMES[current_theme]["background"],
+    corner_radius=0
+)
+content.pack(side="left", fill="both", expand=True)
+
+action_bar = customtkinter.CTkFrame(content, fg_color="transparent")
+action_bar.pack(side="bottom", fill="x", padx=S(18), pady=(S(4), S(12)))
+
+theme_button = customtkinter.CTkButton(
+    action_bar,
+    text="Light Mode" if current_theme == "dark" else "Dark Mode",
+    command=toggle_theme,
+    width=S(125),
+    height=S(38),
+    fg_color=THEMES[current_theme]["accent"],
+    hover_color=THEMES[current_theme]["accent_hover"],
+    text_color="#FFFFFF",
+)
+theme_button.pack(side="right", padx=(S(8), 0))
+
+usage_stats_button = customtkinter.CTkButton(
+    action_bar,
+    text="Usage Statistics",
+    command=show_usage_stats,
+    width=S(150),
+    height=S(38),
+    fg_color=THEMES[current_theme]["accent"],
+    hover_color=THEMES[current_theme]["accent_hover"],
+    text_color="#FFFFFF",
+)
+usage_stats_button.pack(side="right")
+
+# ==================== WELCOME MESSAGE ====================
+welcome_text = f"Welcome, {current_user}" if current_user else ""
+
+welcome_label = customtkinter.CTkLabel(
+    content,
+    text=welcome_text,
+    font=("Courier", S(35), "bold"),
+    bg_color=THEMES[current_theme]["background"],
+    text_color=THEMES[current_theme]["text"],
+)
+welcome_label.pack(side="bottom", pady=20)
+
+# ==================== BACKGROUND IMAGE ====================
+background_image = customtkinter.CTkImage(
+    light_image=Image.open(resource_path(f"{IMG_DIR}/2bg.png")),
+    size=(BG_SIZE, BG_SIZE)
+)
+background_label = customtkinter.CTkLabel(content, image=background_image, text="")
+background_label.pack(side="top", expand=True)
+
+# ==================== SIDEBAR TITLE ====================
+sidebar_title = customtkinter.CTkLabel(
+    sidebar,
+    text="Choose Login app",
+    height=40,
+    width=100,
+    font=("Courier", S(18), "bold"),
+    text_color=THEMES[current_theme]["text"],
+    fg_color="transparent"
+)
+sidebar_title.pack(side="top", padx=4, pady=(S(8), S(5)))
+
+sidebar_items = customtkinter.CTkScrollableFrame(
+    sidebar,
+    width=SIDEBAR_W - S(12),
+    fg_color=THEMES[current_theme]["panel"],
+    scrollbar_button_color=THEMES[current_theme]["scrollbar"],
+    scrollbar_button_hover_color=THEMES[current_theme]["hover"],
+    corner_radius=0,
+)
+sidebar_items.pack(side="top", fill="both", expand=True, padx=S(3), pady=S(3))
+
+# ==================== SOCIAL APPS ====================
+SITES = [
+    ("fb.png", (42, 42), "Facebook", "https://www.facebook.com"),
+    ("yt.png", (42, 42), "YouTube", "https://www.youtube.com"),
+    ("ins.png", (42, 42), "Instagram", "https://www.instagram.com"),
+    ("gm.png", (42, 42), "Gmail", "https://mail.google.com"),
+    ("wa.png", (42, 42), "WhatsApp", "https://web.whatsapp.com"),
+    ("ln.png", (42, 42), "LinkedIn", "https://www.linkedin.com"),
+    ("git.png", (42, 42), "GitHub", "https://www.github.com"),
+    ("tiktok.png", (42, 42), "TikTok", "https://www.tiktok.com/"),
+    ("google.png", (42, 42), "Google", "https://www.google.com/"),
+]
+
+for file, size, name, link in SITES:
+    make_button(make_logo(file, size), name, link)
+
+apply_theme()
+
+# ==================== START APPLICATION ====================
+window.mainloop()
