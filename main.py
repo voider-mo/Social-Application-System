@@ -159,8 +159,15 @@ def set_icon():
 # ==================== IMAGE ====================
 def make_logo(filename, size):
     size = (S(size[0]), S(size[1]))
+    light_image = Image.open(resource_path(f"{IMG_DIR}/{filename}")).convert("RGBA")
+    dark_image = None
+    if filename in {"git.png", "tiktok.png"}:
+        dark_image = Image.new("RGBA", light_image.size, (255, 255, 255, 0))
+        dark_image.putalpha(light_image.getchannel("A"))
+
     return customtkinter.CTkImage(
-        light_image=Image.open(resource_path(f"{IMG_DIR}/{filename}")).convert("RGBA"),
+        light_image=light_image,
+        dark_image=dark_image,
         size=size
     )
 
@@ -191,13 +198,11 @@ def apply_theme(save_preference=False):
     )
     sidebar_title.configure(text_color=colors["text"])
 
-    for button, app_name in application_buttons:
-        button_color = colors["button"]
-        hover_color = colors["hover"]
-        if current_theme == "dark" and app_name == "TikTok":
-            button_color = "#FFFFFF"
-            hover_color = "#E7E7E7"
-        button.configure(fg_color=button_color, hover_color=hover_color)
+    for button, _ in application_buttons:
+        button.configure(
+            fg_color=colors["button"],
+            hover_color=colors["hover"],
+        )
 
     usage_stats_button.configure(
         fg_color=colors["accent"],
@@ -530,7 +535,7 @@ def make_button(logo, title, url):
         fg_color=THEMES[current_theme]["button"],
         hover_color=THEMES[current_theme]["hover"]
     )
-    btn.pack(side="top", pady=BTN_PAD)
+    btn.pack(side="top", pady=(BTN_PAD, S(8)))
     btn.configure(command=lambda: (animate_press(btn), open_site(title, url)))
     application_buttons.append((btn, title))
 
