@@ -1,6 +1,7 @@
 
 import os
 import sys
+from PIL import Image
 
 
 def resource_path(relative):
@@ -11,6 +12,14 @@ def resource_path(relative):
     )
 
     return os.path.join(base, relative)
+
+
+def resize_image_to_fit(image, max_size):
+    """Return a high-quality copy fitted inside max_size without cropping."""
+    width, height = (max(1, int(value)) for value in max_size)
+    resized = image.copy()
+    resized.thumbnail((width, height), Image.Resampling.LANCZOS)
+    return resized
 
 
 def center_window(win, w, h):

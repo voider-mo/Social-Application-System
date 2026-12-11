@@ -7,7 +7,7 @@ import customtkinter as ctk
 from tkinter import messagebox
 from PIL import Image
 from database import authenticate_user, initialize_database, register_user
-from utils import resource_path
+from utils import resource_path, resize_image_to_fit
 
 if getattr(sys, "frozen", False) and any(
     arg in ("--main-app", "--webview") for arg in sys.argv[1:]
@@ -43,6 +43,8 @@ def register():
                 "Error",
                 "Username or Email already exists"
             )
+        elif isinstance(e, ValueError):
+            messagebox.showerror("Invalid Password", str(e))
         else:
             messagebox.showerror("Database Error", f"Could not create account:\n{e}")
 
@@ -129,7 +131,7 @@ def build_layout():
     )
     right_frame = ctk.CTkFrame(
         app,
-        fg_color="#FFFFFF",
+        fg_color="#050404",
         corner_radius=0
     )
     right_frame.place(
@@ -140,26 +142,67 @@ def build_layout():
     )
     image_path = resource_path("c.png")
     if os.path.exists(image_path):
-        pil_img = Image.open(image_path).resize(
-            (500, 1000),
-            Image.Resampling.LANCZOS
-        )
+        original_image = Image.open(image_path).convert("RGBA")
         bg_image = ctk.CTkImage(
-            light_image=pil_img,
-            dark_image=pil_img,
-            size=(500, 500)
+            light_image=original_image,
+            size=(1, 1)
         )
         bg_label = ctk.CTkLabel(
             right_frame,
             image=bg_image,
-            text=""
+            text="",
+            fg_color="transparent",
         )
         bg_label.place(
-            relx=0,
-            rely=0,
-            relwidth=1,
-            relheight=1
+            relx=0.5,
+            rely=0.5,
+            anchor="center",
         )
+
+        resize_job = None
+        displayed_size = None
+
+        def resize_login_background():
+            nonlocal resize_job, displayed_size
+            resize_job = None
+            if not right_frame.winfo_exists():
+                return
+
+            widget_scale = right_frame._get_widget_scaling()
+            available_size = (
+                int(right_frame.winfo_width() / widget_scale) - 24,
+                int(right_frame.winfo_height() / widget_scale) - 24,
+            )
+            if min(available_size) < 1:
+                return
+
+            resized_image = resize_image_to_fit(original_image, available_size)
+            if resized_image.size == displayed_size:
+                return
+
+            displayed_size = resized_image.size
+            bg_image.configure(
+                light_image=resized_image,
+                size=resized_image.size,
+            )
+            bg_label.configure(
+                width=resized_image.width,
+                height=resized_image.height,
+            )
+
+        def schedule_login_background_resize(_event=None):
+            nonlocal resize_job
+            if resize_job is not None:
+                app.after_cancel(resize_job)
+            delay = 0 if displayed_size is None else 80
+            resize_job = app.after(delay, resize_login_background)
+
+        right_frame.bind(
+            "<Configure>",
+            schedule_login_background_resize,
+            add="+",
+        )
+        app.after_idle(schedule_login_background_resize)
     return left_frame
 
 # ==================== LOGIN PAGE ====================

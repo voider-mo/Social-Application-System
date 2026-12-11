@@ -1,10 +1,23 @@
 """Shared SQLite setup and connection helpers for the application."""
 
+import base64
+import hashlib
+import hmac
 import os
+import secrets
 import sqlite3
 import sys
 import time
 from datetime import datetime
+from urllib.parse import urlsplit, urlunsplit
+
+
+PASSWORD_ALGORITHM = "pbkdf2_sha256"
+PASSWORD_VERSION = "1"
+PASSWORD_ITERATIONS = 600_000
+PASSWORD_SALT_BYTES = 16
+PASSWORD_MAX_BYTES = 1024
+PASSWORD_MAX_ITERATIONS = 2_000_000
 
 
 def get_database_path():
@@ -83,6 +96,21 @@ def initialize_database():
                 FOREIGN KEY (user_id) REFERENCES users(id)
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS custom_apps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                app_name TEXT NOT NULL,
+                app_url TEXT NOT NULL,
+                icon_path TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_apps_user_url
+            ON custom_apps(user_id, app_url COLLATE NOCASE)
+        """)
         session_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(usage_sessions)")
         }
@@ -96,14 +124,58 @@ def initialize_database():
         connection.close()
 
 
+def _derive_password_hash(password, salt, iterations):
+    if not isinstance(password, str):
+        raise ValueError("Password must be text")
+    password_bytes = password.encode("utf-8")
+    if len(password_bytes) > PASSWORD_MAX_BYTES:
+        raise ValueError("Password is too long")
+    return hashlib.pbkdf2_hmac("sha256", password_bytes, salt, iterations)
+
+
+def hash_password(password):
+    """Return a versioned PBKDF2 hash with a fresh random salt."""
+    salt = secrets.token_bytes(PASSWORD_SALT_BYTES)
+    digest = _derive_password_hash(password, salt, PASSWORD_ITERATIONS)
+    salt_text = base64.urlsafe_b64encode(salt).decode("ascii").rstrip("=")
+    digest_text = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return f"{PASSWORD_ALGORITHM}${PASSWORD_VERSION}${PASSWORD_ITERATIONS}${salt_text}${digest_text}"
+
+
+def _has_password_hash_marker(stored_password):
+    return stored_password.split("$", 1)[0] == PASSWORD_ALGORITHM
+
+
+def verify_password(stored_password, password):
+    """Verify the supported encoded password format without logging secrets."""
+    if not isinstance(stored_password, str) or not isinstance(password, str):
+        return False
+    try:
+        algorithm, version, iteration_text, salt_text, digest_text = stored_password.split("$")
+        if algorithm != PASSWORD_ALGORITHM or version != PASSWORD_VERSION:
+            return False
+        iterations = int(iteration_text)
+        if not 100_000 <= iterations <= PASSWORD_MAX_ITERATIONS:
+            return False
+        salt = base64.urlsafe_b64decode(salt_text + "=" * (-len(salt_text) % 4))
+        expected = base64.urlsafe_b64decode(digest_text + "=" * (-len(digest_text) % 4))
+        if len(salt) != PASSWORD_SALT_BYTES or len(expected) != hashlib.sha256().digest_size:
+            return False
+        actual = _derive_password_hash(password, salt, iterations)
+    except (ValueError, TypeError, UnicodeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
 def register_user(username, password, email, phone):
-    """Create an account using the application's existing password format."""
+    """Create an account while storing only its password hash."""
+    password_hash = hash_password(password)
     connection = get_connection()
     try:
         cursor = connection.execute("""
             INSERT INTO users (username, password, email, phone)
             VALUES (?, ?, ?, ?)
-        """, (username, password, email, phone))
+        """, (username, password_hash, email, phone))
         connection.commit()
         return cursor.lastrowid
     except sqlite3.Error:
@@ -114,14 +186,189 @@ def register_user(username, password, email, phone):
 
 
 def authenticate_user(username, password):
-    """Return a matching account ID and username, or None."""
+    """Verify an account and upgrade a valid legacy password in place."""
+    if not isinstance(password, str) or len(password.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        return None
+    connection = get_connection()
+    try:
+        row = connection.execute("""
+            SELECT id, username, password
+            FROM users
+            WHERE username = ?
+        """, (username,)).fetchone()
+        if row is None:
+            return None
+
+        user_id, stored_username, stored_password = row
+        if _has_password_hash_marker(stored_password):
+            return (user_id, stored_username) if verify_password(stored_password, password) else None
+
+        try:
+            matches_legacy = hmac.compare_digest(
+                stored_password.encode("utf-8"), password.encode("utf-8")
+            )
+        except (AttributeError, UnicodeError):
+            return None
+        if not matches_legacy:
+            return None
+
+        replacement_hash = hash_password(password)
+        connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute(
+            "SELECT password FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if current is None:
+            connection.rollback()
+            return None
+        current_password = current[0]
+        if _has_password_hash_marker(current_password):
+            connection.commit()
+            return (user_id, stored_username) if verify_password(current_password, password) else None
+        try:
+            still_matches = hmac.compare_digest(
+                current_password.encode("utf-8"), password.encode("utf-8")
+            )
+        except (AttributeError, UnicodeError):
+            connection.rollback()
+            return None
+        if not still_matches:
+            connection.rollback()
+            return None
+
+        connection.execute(
+            "UPDATE users SET password = ? WHERE id = ?",
+            (replacement_hash, user_id),
+        )
+        connection.commit()
+        return user_id, stored_username
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def normalize_custom_app_url(app_url):
+    """Validate and normalize a custom app's HTTP or HTTPS URL."""
+    value = (app_url or "").strip()
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Enter a valid website URL starting with http:// or https://") from exc
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "/", parsed.query, parsed.fragment))
+
+
+def get_custom_apps(user_id):
+    """List only the custom apps belonging to one account."""
+    if user_id is None:
+        return []
     connection = get_connection()
     try:
         return connection.execute("""
-            SELECT id, username
-            FROM users
-            WHERE username = ? AND password = ?
-        """, (username, password)).fetchone()
+            SELECT id, app_name, app_url, icon_path, created_at
+            FROM custom_apps
+            WHERE user_id = ?
+            ORDER BY id
+        """, (user_id,)).fetchall()
+    finally:
+        connection.close()
+
+
+def get_custom_app(user_id, app_id):
+    """Fetch one custom app only when it belongs to the signed-in account."""
+    if user_id is None:
+        return None
+    connection = get_connection()
+    try:
+        return connection.execute("""
+            SELECT id, app_name, app_url, icon_path, created_at
+            FROM custom_apps
+            WHERE user_id = ? AND id = ?
+        """, (user_id, app_id)).fetchone()
+    finally:
+        connection.close()
+
+
+def add_custom_app(user_id, app_name, app_url, icon_path=None):
+    """Add an app for one user; the same URL cannot be duplicated for that user."""
+    if user_id is None:
+        raise ValueError("A signed-in user is required")
+    name = (app_name or "").strip()
+    if not name:
+        raise ValueError("App name cannot be empty")
+    url = normalize_custom_app_url(app_url)
+    connection = get_connection()
+    try:
+        cursor = connection.execute("""
+            INSERT INTO custom_apps (user_id, app_name, app_url, icon_path)
+            VALUES (?, ?, ?, ?)
+        """, (user_id, name, url, icon_path))
+        connection.commit()
+        return cursor.lastrowid
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def update_custom_app(user_id, app_id, app_name, app_url, icon_path):
+    """Update only a custom app owned by the signed-in user."""
+    if user_id is None:
+        return False
+    name = (app_name or "").strip()
+    if not name:
+        raise ValueError("App name cannot be empty")
+    url = normalize_custom_app_url(app_url)
+    connection = get_connection()
+    try:
+        cursor = connection.execute("""
+            UPDATE custom_apps
+            SET app_name = ?, app_url = ?, icon_path = ?
+            WHERE user_id = ? AND id = ?
+        """, (name, url, icon_path, user_id, app_id))
+        connection.commit()
+        return cursor.rowcount == 1
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def delete_custom_app(user_id, app_id):
+    """Delete only an app owned by the signed-in user."""
+    if user_id is None:
+        return False
+    connection = get_connection()
+    try:
+        cursor = connection.execute(
+            "DELETE FROM custom_apps WHERE user_id = ? AND id = ?",
+            (user_id, app_id),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
+    except sqlite3.Error:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def custom_icon_is_used(icon_path):
+    if not icon_path:
+        return False
+    connection = get_connection()
+    try:
+        return connection.execute(
+            "SELECT 1 FROM custom_apps WHERE icon_path = ? LIMIT 1",
+            (icon_path,),
+        ).fetchone() is not None
     finally:
         connection.close()
 

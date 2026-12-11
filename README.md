@@ -33,7 +33,11 @@ The main screen uses a scrollable sidebar for Facebook, YouTube, Instagram, Gmai
 
 ## Database
 
-`database.py` owns SQLite connections, schema creation and migration, account registration and login queries, usage-session writes and recovery, heartbeat updates, and usage-statistics queries. Both entry points call the same initializer before showing their main window. It creates `users` and `usage_sessions` when needed and adds missing email, phone, or heartbeat columns to older databases. Existing accounts and password values are retained. The database is stored beside the source files when running Python, or beside the executable in a PyInstaller build. Keep `appguard.db` there to retain accounts and statistics. The UI files call database functions and do not contain SQL statements.
+`database.py` owns SQLite connections, schema creation and migration, account registration and login queries, custom-app queries, usage-session writes and recovery, heartbeat updates, and usage-statistics queries. Both entry points call the same initializer before showing their main window. It creates `users`, `usage_sessions`, and `custom_apps` when needed and adds missing columns to older databases. Existing accounts, IDs, and usage sessions are retained. The database is stored beside the source files when running Python, or beside the executable in a PyInstaller build. Keep `appguard.db` there to retain accounts and statistics. The UI files call database functions and do not contain SQL statements.
+
+New accounts store a versioned `pbkdf2_sha256` password hash in the existing `users.password` column, with a random per-account salt and the iteration count. Older accounts remain usable: after a correct login, the plaintext value is replaced in the same row with a hash. Wrong passwords do not trigger migration. Password hashing uses only Python's standard library.
+
+Custom apps belong to the signed-in account through `custom_apps.user_id`. Each database read, edit, and deletion is scoped to that account. Duplicate website URLs are rejected per user. Optional PNG, JPEG, or ICO images are converted to PNG files under `app_data/custom_icons/`; icon files are not stored in SQLite. Deleting a custom app leaves its historical usage sessions intact.
 
 While a website window is open, the main application saves a usage heartbeat every 30 seconds. On the next start, unfinished sessions are closed using the last saved heartbeat, so time while the program was closed is not added to usage. Older sessions without heartbeat data are recovered using their start time and the recovery time. Normal exits save their end time and measured duration.
 
@@ -49,4 +53,6 @@ c.png                   Login screen image
 for webview image/      Application icons and images
 requirements.txt        Python package dependencies
 theme.txt               Saved main-window theme, created on first change
+app_data/custom_icons/  User-selected custom app icons, created when needed
+tests/                  Isolated database and account-security tests
 ```

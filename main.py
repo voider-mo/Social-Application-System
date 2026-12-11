@@ -5,13 +5,25 @@ import subprocess
 import time
 import threading
 import queue
-from utils import resource_path
+import io
+import uuid
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from tkinter import filedialog, messagebox
+from utils import resource_path, resize_image_to_fit
 from database import (
+    add_custom_app,
+    custom_icon_is_used,
+    delete_custom_app,
     end_usage_session,
+    get_custom_app,
+    get_custom_apps,
     get_usage_stats as fetch_usage_stats,
     initialize_database,
+    normalize_custom_app_url,
     recover_open_usage_sessions,
     start_usage_session,
+    update_custom_app,
     update_usage_heartbeat,
 )
 
@@ -78,6 +90,11 @@ BTN_H = 52
 BTN_PAD = 4
 BG_SIZE = 800
 IMG_DIR = "for webview image"
+if getattr(sys, "frozen", False):
+    APP_DATA_DIR = os.path.join(os.path.dirname(sys.executable), "app_data")
+else:
+    APP_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_data")
+CUSTOM_ICON_DIR = os.path.join(APP_DATA_DIR, "custom_icons")
 
 THEMES = {
     "light": {
@@ -122,6 +139,12 @@ shutting_down = False
 shutdown_attempts = 0
 application_buttons = []
 stats_windows = []
+custom_app_widgets = []
+custom_app_images = {}
+custom_app_buttons = []
+custom_management_buttons = []
+custom_apps_heading = None
+add_custom_app_button = None
 
 # ==================== MAIN WINDOW ====================
 window = customtkinter.CTk()
@@ -171,6 +194,53 @@ def make_logo(filename, size):
         size=size
     )
 
+
+def save_custom_icon(image):
+    os.makedirs(CUSTOM_ICON_DIR, exist_ok=True)
+    prepared = image.convert("RGBA")
+    prepared.thumbnail((256, 256), Image.Resampling.LANCZOS)
+    icon_path = os.path.join(CUSTOM_ICON_DIR, f"{uuid.uuid4().hex}.png")
+    prepared.save(icon_path, format="PNG")
+    return icon_path
+
+
+def cleanup_custom_icon(icon_path):
+    if not icon_path or custom_icon_is_used(icon_path):
+        return
+    try:
+        icons_directory = os.path.realpath(CUSTOM_ICON_DIR)
+        resolved_path = os.path.realpath(icon_path)
+        if os.path.commonpath((icons_directory, resolved_path)) != icons_directory:
+            return
+        if os.path.isfile(resolved_path):
+            os.remove(resolved_path)
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+
+
+def load_custom_icon(icon_path, size=(36, 36)):
+    if not icon_path or not os.path.isfile(icon_path):
+        return None
+    try:
+        image = Image.open(icon_path).convert("RGBA")
+        image.thumbnail((S(size[0]), S(size[1])), Image.Resampling.LANCZOS)
+        return customtkinter.CTkImage(light_image=image, dark_image=image, size=image.size)
+    except (OSError, ValueError):
+        return None
+
+
+def fetch_favicon(app_url):
+    parsed = urlsplit(normalize_custom_app_url(app_url))
+    favicon_url = f"{parsed.scheme}://{parsed.netloc}/favicon.ico"
+    request = Request(favicon_url, headers={"User-Agent": "SocialApplicationSystem/1.0"})
+    with urlopen(request, timeout=3) as response:
+        data = response.read(1_000_001)
+    if len(data) > 1_000_000:
+        raise ValueError("The website icon is too large")
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+        return image.convert("RGBA")
+
 # ==================== BUTTON ANIMATION ====================
 def animate_press(btn):
     btn.pack_configure(pady=(BTN_PAD + 4, max(0, BTN_PAD - 4)))
@@ -198,10 +268,26 @@ def apply_theme(save_preference=False):
     )
     sidebar_title.configure(text_color=colors["text"])
 
+    if custom_apps_heading is not None:
+        custom_apps_heading.configure(text_color=colors["text"])
+    if add_custom_app_button is not None:
+        add_custom_app_button.configure(
+            fg_color=colors["accent"],
+            hover_color=colors["accent_hover"],
+            text_color="#FFFFFF",
+        )
+
     for button, _ in application_buttons:
         button.configure(
             fg_color=colors["button"],
             hover_color=colors["hover"],
+        )
+
+    for button in custom_management_buttons:
+        button.configure(
+            fg_color=colors["button"],
+            hover_color=colors["hover"],
+            text_color=colors["text"],
         )
 
     usage_stats_button.configure(
@@ -454,14 +540,317 @@ def show_usage_stats():
     threading.Thread(target=load_stats, daemon=True).start()
     stats_window.after(100, display_stats)
 
+
+def refresh_custom_apps():
+    global custom_app_widgets, custom_app_images, custom_app_buttons
+    global custom_management_buttons, application_buttons
+
+    for row in custom_app_widgets:
+        if row.winfo_exists():
+            row.destroy()
+    application_buttons = [
+        (button, name) for button, name in application_buttons
+        if button not in custom_app_buttons
+    ]
+    custom_app_widgets = []
+    custom_app_images = {}
+    custom_app_buttons = []
+    custom_management_buttons = []
+
+    try:
+        apps = get_custom_apps(current_user_id)
+    except sqlite3.Error as exc:
+        messagebox.showerror("Database Error", f"Could not load My Apps:\n{exc}", parent=window)
+        return
+
+    for app_id, name, url, icon_path, _created_at in apps:
+        row = customtkinter.CTkFrame(sidebar_items, fg_color="transparent")
+        row.pack(fill="x", padx=S(3), pady=(BTN_PAD, S(6)))
+        icon = load_custom_icon(icon_path, size=(34, 34))
+        open_button = customtkinter.CTkButton(
+            row,
+            image=icon,
+            text=name,
+            compound="left",
+            anchor="w",
+            width=max(S(70), SIDEBAR_W - S(112)),
+            height=BTN_H,
+            cursor="hand2",
+            corner_radius=14,
+            fg_color=THEMES[current_theme]["button"],
+            hover_color=THEMES[current_theme]["hover"],
+        )
+        open_button.pack(side="left", fill="x", expand=True, padx=(0, S(3)))
+        open_button.configure(command=lambda selected_id=app_id: open_custom_app(selected_id))
+
+        edit_button = customtkinter.CTkButton(
+            row,
+            text="Edit",
+            width=S(42),
+            height=BTN_H,
+            command=lambda selected_id=app_id: show_custom_app_dialog(selected_id),
+            fg_color=THEMES[current_theme]["button"],
+            hover_color=THEMES[current_theme]["hover"],
+            text_color=THEMES[current_theme]["text"],
+        )
+        edit_button.pack(side="left", padx=(0, S(3)))
+        delete_button = customtkinter.CTkButton(
+            row,
+            text="Del",
+            width=S(38),
+            height=BTN_H,
+            command=lambda selected_id=app_id: confirm_delete_custom_app(selected_id),
+            fg_color=THEMES[current_theme]["button"],
+            hover_color=THEMES[current_theme]["hover"],
+            text_color=THEMES[current_theme]["text"],
+        )
+        delete_button.pack(side="left")
+
+        application_buttons.append((open_button, name))
+        custom_app_buttons.append(open_button)
+        custom_management_buttons.extend((edit_button, delete_button))
+        custom_app_widgets.append(row)
+        if icon is not None:
+            custom_app_images[app_id] = icon
+
+    apply_theme()
+
+
+def open_custom_app(app_id):
+    try:
+        app_data = get_custom_app(current_user_id, app_id)
+    except sqlite3.Error as exc:
+        messagebox.showerror("Database Error", f"Could not open this app:\n{exc}", parent=window)
+        return
+    if app_data is None:
+        messagebox.showerror("App Unavailable", "This app does not belong to the current account.", parent=window)
+        refresh_custom_apps()
+        return
+    _app_id, name, url, _icon_path, _created_at = app_data
+    open_site(name, url, app_key=f"custom:{app_id}")
+
+
+def confirm_delete_custom_app(app_id):
+    try:
+        app_data = get_custom_app(current_user_id, app_id)
+    except sqlite3.Error as exc:
+        messagebox.showerror("Database Error", f"Could not delete this app:\n{exc}", parent=window)
+        return
+    if app_data is None:
+        refresh_custom_apps()
+        return
+    if not messagebox.askyesno(
+        "Delete App",
+        f"Delete {app_data[1]} from My Apps? Previous usage sessions will remain.",
+        parent=window,
+    ):
+        return
+    try:
+        deleted = delete_custom_app(current_user_id, app_id)
+        if deleted:
+            cleanup_custom_icon(app_data[3])
+            refresh_custom_apps()
+    except sqlite3.Error as exc:
+        messagebox.showerror("Database Error", f"Could not delete this app:\n{exc}", parent=window)
+
+
+def show_custom_app_dialog(app_id=None):
+    editing = app_id is not None
+    try:
+        app_data = get_custom_app(current_user_id, app_id) if editing else None
+    except sqlite3.Error as exc:
+        messagebox.showerror("Database Error", f"Could not load this app:\n{exc}", parent=window)
+        return
+    if editing and app_data is None:
+        messagebox.showerror("App Unavailable", "This app does not belong to the current account.", parent=window)
+        refresh_custom_apps()
+        return
+
+    dialog = customtkinter.CTkToplevel(window)
+    dialog.title("Edit App" if editing else "Add App")
+    dialog.geometry("480x390")
+    dialog.resizable(False, False)
+    dialog.transient(window)
+    dialog.grab_set()
+
+    name_entry = customtkinter.CTkEntry(dialog, placeholder_text="App Name", width=390)
+    name_entry.pack(padx=24, pady=(24, 10))
+    url_entry = customtkinter.CTkEntry(dialog, placeholder_text="Website URL (https://...)", width=390)
+    url_entry.pack(padx=24, pady=10)
+    if editing:
+        name_entry.insert(0, app_data[1])
+        url_entry.insert(0, app_data[2])
+
+    selected = {
+        "image": None,
+        "path": app_data[3] if editing else None,
+        "auto_fetched_url": None,
+    }
+    preview_label = customtkinter.CTkLabel(dialog, text="No icon selected", width=78, height=68)
+    preview_label.pack(pady=(3, 8))
+
+    def show_preview():
+        try:
+            if selected["image"] is not None:
+                image = selected["image"].copy()
+            elif selected["path"] and os.path.isfile(selected["path"]):
+                image = Image.open(selected["path"]).convert("RGBA")
+            else:
+                preview_label.configure(image=None, text="No icon selected")
+                preview_label.image = None
+                return
+            image.thumbnail((56, 56), Image.Resampling.LANCZOS)
+            preview = customtkinter.CTkImage(light_image=image, dark_image=image, size=image.size)
+            preview_label.configure(image=preview, text="")
+            preview_label.image = preview
+        except (OSError, ValueError):
+            preview_label.configure(image=None, text="Icon unavailable")
+            preview_label.image = None
+
+    show_preview()
+
+    def choose_icon():
+        path = filedialog.askopenfilename(
+            parent=dialog,
+            title="Choose an App Icon",
+            filetypes=[("Supported images", "*.png *.jpg *.jpeg *.ico"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with Image.open(path) as image:
+                image.load()
+                selected["image"] = image.convert("RGBA")
+            selected["path"] = None
+            show_preview()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Invalid Icon", f"Could not open this image:\n{exc}", parent=dialog)
+
+    def choose_favicon():
+        url = url_entry.get().strip()
+        try:
+            normalize_custom_app_url(url)
+        except ValueError as exc:
+            messagebox.showerror("Invalid URL", str(exc), parent=dialog)
+            return
+        favicon_button.configure(state="disabled", text="Loading...")
+
+        def download():
+            try:
+                image = fetch_favicon(url)
+                result = (True, image)
+            except Exception:
+                result = (False, None)
+
+            def finish_download():
+                if not dialog.winfo_exists():
+                    return
+                favicon_button.configure(state="normal", text="Try Website Icon")
+                if result[0]:
+                    selected["image"] = result[1]
+                    selected["path"] = None
+                    show_preview()
+                else:
+                    messagebox.showinfo(
+                        "Icon Not Available",
+                        "The website icon could not be downloaded. You can choose an image file instead.",
+                        parent=dialog,
+                    )
+
+            try:
+                dialog.after(0, finish_download)
+            except Exception:
+                pass
+
+        threading.Thread(target=download, daemon=True).start()
+
+    def auto_fetch_favicon(_event=None):
+        url = url_entry.get().strip()
+        if selected["image"] is not None or selected["path"]:
+            return
+        if not url or selected["auto_fetched_url"] == url:
+            return
+        selected["auto_fetched_url"] = url
+        choose_favicon()
+
+    url_entry.bind("<FocusOut>", auto_fetch_favicon, add="+")
+
+    icon_buttons = customtkinter.CTkFrame(dialog, fg_color="transparent")
+    icon_buttons.pack(pady=(0, 12))
+    customtkinter.CTkButton(icon_buttons, text="Upload Icon", command=choose_icon).pack(side="left", padx=6)
+    favicon_button = customtkinter.CTkButton(
+        icon_buttons, text="Try Website Icon", command=choose_favicon
+    )
+    favicon_button.pack(side="left", padx=6)
+
+    def save_app():
+        name = name_entry.get().strip()
+        raw_url = url_entry.get().strip()
+        if not name:
+            messagebox.showerror("Invalid App", "App name cannot be empty.", parent=dialog)
+            return
+        try:
+            normalized_url = normalize_custom_app_url(raw_url)
+        except ValueError as exc:
+            messagebox.showerror("Invalid URL", str(exc), parent=dialog)
+            return
+
+        new_icon_path = selected["path"]
+        created_icon_path = None
+        try:
+            if selected["image"] is not None:
+                created_icon_path = save_custom_icon(selected["image"])
+                new_icon_path = created_icon_path
+            if editing:
+                saved = update_custom_app(
+                    current_user_id, app_id, name, normalized_url, new_icon_path
+                )
+            else:
+                add_custom_app(current_user_id, name, normalized_url, new_icon_path)
+                saved = True
+            if not saved:
+                if created_icon_path:
+                    cleanup_custom_icon(created_icon_path)
+                messagebox.showerror("App Unavailable", "This app could not be updated.", parent=dialog)
+                return
+        except sqlite3.IntegrityError:
+            if created_icon_path:
+                cleanup_custom_icon(created_icon_path)
+            messagebox.showerror(
+                "Duplicate App",
+                "This website is already in My Apps for this account.",
+                parent=dialog,
+            )
+            return
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            if created_icon_path:
+                cleanup_custom_icon(created_icon_path)
+            messagebox.showerror("Could Not Save App", str(exc), parent=dialog)
+            return
+
+        if editing and app_data[3] != new_icon_path:
+            cleanup_custom_icon(app_data[3])
+        dialog.destroy()
+        refresh_custom_apps()
+
+    footer = customtkinter.CTkFrame(dialog, fg_color="transparent")
+    footer.pack(side="bottom", pady=(5, 20))
+    customtkinter.CTkButton(
+        footer, text="Save" if editing else "Add App", command=save_app
+    ).pack(side="left", padx=8)
+    customtkinter.CTkButton(
+        footer, text="Cancel", command=dialog.destroy, fg_color="#666666"
+    ).pack(side="left", padx=8)
+
 # ==================== OPEN WEBSITE ====================
-def open_site(title, url):
-    existing_app = running_apps.get(title)
+def open_site(title, url, app_key=None):
+    app_key = app_key or f"site:{title}"
+    existing_app = running_apps.get(app_key)
     if existing_app is not None:
         if existing_app["process"].poll() is None:
-            restore_application_window(title)
+            restore_application_window(app_key)
             return
-        finish_application(title, existing_app["process"])
+        finish_application(app_key, existing_app["process"])
 
     args = ["--webview", title, url]
 
@@ -472,12 +861,13 @@ def open_site(title, url):
 
     try:
         process = subprocess.Popen(cmd)
-        running_apps[title] = {
+        running_apps[app_key] = {
+            "title": title,
             "process": process,
             "session": start_usage(title),
             "last_heartbeat": time.monotonic(),
         }
-        check_webview(title, process)
+        check_webview(app_key, process)
     except Exception as e:
         from tkinter import messagebox
 
@@ -620,12 +1010,77 @@ welcome_label = customtkinter.CTkLabel(
 welcome_label.pack(side="bottom", pady=20)
 
 # ==================== BACKGROUND IMAGE ====================
+original_background_image = Image.open(
+    resource_path(f"{IMG_DIR}/dd.png")
+).convert("RGBA")
 background_image = customtkinter.CTkImage(
-    light_image=Image.open(resource_path(f"{IMG_DIR}/2bg.png")),
-    size=(BG_SIZE, BG_SIZE)
+    light_image=original_background_image,
+    size=(1, 1),
 )
-background_label = customtkinter.CTkLabel(content, image=background_image, text="")
-background_label.pack(side="top", expand=True)
+background_area = customtkinter.CTkFrame(
+    content,
+    fg_color="transparent",
+    corner_radius=0,
+)
+background_area.pack(side="top", fill="both", expand=True)
+background_label = customtkinter.CTkLabel(
+    background_area,
+    image=background_image,
+    text="",
+    fg_color="transparent",
+)
+background_label.place(relx=0.5, rely=0.5, anchor="center")
+
+background_resize_job = None
+background_display_size = None
+
+
+def resize_background_image():
+    global background_resize_job, background_display_size
+    background_resize_job = None
+    if not background_area.winfo_exists():
+        return
+
+    widget_scale = background_area._get_widget_scaling()
+    available_width = min(
+        int(background_area.winfo_width() / widget_scale) - S(32),
+        BG_SIZE,
+    )
+    available_height = min(
+        int(background_area.winfo_height() / widget_scale) - S(32),
+        BG_SIZE,
+    )
+    if min(available_width, available_height) < 1:
+        return
+
+    resized_image = resize_image_to_fit(
+        original_background_image,
+        (available_width, available_height),
+    )
+    if resized_image.size == background_display_size:
+        return
+
+    background_display_size = resized_image.size
+    background_image.configure(
+        light_image=resized_image,
+        size=resized_image.size,
+    )
+    background_label.configure(
+        width=resized_image.width,
+        height=resized_image.height,
+    )
+
+
+def schedule_background_resize(_event=None):
+    global background_resize_job
+    if background_resize_job is not None:
+        window.after_cancel(background_resize_job)
+    delay = 0 if background_display_size is None else 80
+    background_resize_job = window.after(delay, resize_background_image)
+
+
+background_area.bind("<Configure>", schedule_background_resize, add="+")
+window.after_idle(schedule_background_resize)
 
 # ==================== SIDEBAR TITLE ====================
 sidebar_title = customtkinter.CTkLabel(
@@ -665,6 +1120,26 @@ SITES = [
 for file, size, name, link in SITES:
     make_button(make_logo(file, size), name, link)
 
+custom_apps_heading = customtkinter.CTkLabel(
+    sidebar_items,
+    text="My Apps",
+    font=("Arial", S(16), "bold"),
+    text_color=THEMES[current_theme]["text"],
+    anchor="w",
+)
+custom_apps_heading.pack(fill="x", padx=S(8), pady=(S(10), S(4)))
+add_custom_app_button = customtkinter.CTkButton(
+    sidebar_items,
+    text="+ Add App",
+    height=S(38),
+    command=lambda: show_custom_app_dialog(),
+    state="normal" if current_user_id is not None else "disabled",
+    fg_color=THEMES[current_theme]["accent"],
+    hover_color=THEMES[current_theme]["accent_hover"],
+    text_color="#FFFFFF",
+)
+add_custom_app_button.pack(fill="x", padx=S(5), pady=(S(2), S(8)))
+refresh_custom_apps()
 apply_theme()
 
 # ==================== START APPLICATION ====================

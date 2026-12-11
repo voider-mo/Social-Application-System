@@ -9,6 +9,7 @@ venv/
 *.db-shm
 *.db-wal
 theme.txt
+app_data/custom_icons/
 
 # Local configuration and build output
 .env
