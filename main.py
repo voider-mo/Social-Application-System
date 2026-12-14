@@ -175,7 +175,7 @@ window.geometry(f"{WIN_W}x{WIN_H}+{win_x}+{win_y}")
 # ==================== ICON ====================
 def set_icon():
     try:
-        window.iconbitmap(resource_path(f"{IMG_DIR}/cat.ico"))
+        window.iconbitmap(resource_path(f"{IMG_DIR}/1111.ico"))
     except Exception:
         pass
 

@@ -362,5 +362,9 @@ app = ctk.CTk()
 app.title("Login System")
 app.geometry("900x500")
 app.resizable(False, False)
+try:
+    app.iconbitmap(resource_path("for webview image/1111.ico"))
+except Exception:
+    pass
 show_login()
 app.mainloop()
