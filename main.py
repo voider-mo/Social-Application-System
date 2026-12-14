@@ -10,7 +10,7 @@ import uuid
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from tkinter import filedialog, messagebox
-from utils import resource_path, resize_image_to_fit
+from utils import resource_path
 from database import (
     add_custom_app,
     custom_icon_is_used,
@@ -88,7 +88,6 @@ TITLE_H = 30
 SIDEBAR_W = 200
 BTN_H = 52
 BTN_PAD = 4
-BG_SIZE = 800
 IMG_DIR = "for webview image"
 if getattr(sys, "frozen", False):
     APP_DATA_DIR = os.path.join(os.path.dirname(sys.executable), "app_data")
@@ -166,7 +165,6 @@ WIN_W, WIN_H = S(WIN_W), S(WIN_H)
 SIDEBAR_W = S(SIDEBAR_W)
 BTN_H = S(BTN_H)
 BTN_PAD = S(BTN_PAD)
-BG_SIZE = S(BG_SIZE)
 
 win_x = max(0, int((screen_w - WIN_W * scale) // 2))
 win_y = max(0, int((screen_h - WIN_H * scale) // 2) - 20)
@@ -1008,79 +1006,6 @@ welcome_label = customtkinter.CTkLabel(
     text_color=THEMES[current_theme]["text"],
 )
 welcome_label.pack(side="bottom", pady=20)
-
-# ==================== BACKGROUND IMAGE ====================
-original_background_image = Image.open(
-    resource_path(f"{IMG_DIR}/55.png")
-).convert("RGBA")
-background_image = customtkinter.CTkImage(
-    light_image=original_background_image,
-    size=(1, 1),
-)
-background_area = customtkinter.CTkFrame(
-    content,
-    fg_color="transparent",
-    corner_radius=0,
-)
-background_area.pack(side="top", fill="both", expand=True)
-background_label = customtkinter.CTkLabel(
-    background_area,
-    image=background_image,
-    text="",
-    fg_color="transparent",
-)
-background_label.place(relx=0.5, rely=0.5, anchor="center")
-
-background_resize_job = None
-background_display_size = None
-
-
-def resize_background_image():
-    global background_resize_job, background_display_size
-    background_resize_job = None
-    if not background_area.winfo_exists():
-        return
-
-    widget_scale = background_area._get_widget_scaling()
-    available_width = min(
-        int(background_area.winfo_width() / widget_scale) - S(32),
-        BG_SIZE,
-    )
-    available_height = min(
-        int(background_area.winfo_height() / widget_scale) - S(32),
-        BG_SIZE,
-    )
-    if min(available_width, available_height) < 1:
-        return
-
-    resized_image = resize_image_to_fit(
-        original_background_image,
-        (available_width, available_height),
-    )
-    if resized_image.size == background_display_size:
-        return
-
-    background_display_size = resized_image.size
-    background_image.configure(
-        light_image=resized_image,
-        size=resized_image.size,
-    )
-    background_label.configure(
-        width=resized_image.width,
-        height=resized_image.height,
-    )
-
-
-def schedule_background_resize(_event=None):
-    global background_resize_job
-    if background_resize_job is not None:
-        window.after_cancel(background_resize_job)
-    delay = 0 if background_display_size is None else 80
-    background_resize_job = window.after(delay, resize_background_image)
-
-
-background_area.bind("<Configure>", schedule_background_resize, add="+")
-window.after_idle(schedule_background_resize)
 
 # ==================== SIDEBAR TITLE ====================
 sidebar_title = customtkinter.CTkLabel(
