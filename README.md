@@ -20,7 +20,7 @@ python -m pip install -r requirements.txt
 Start the login and registration window with:
 
 ```powershell
-python version5_fixed.py
+python login.py
 ```
 
 After a successful login, the program starts `main.py` and passes the account ID and username to it. To open the main window directly for development, use `python main.py`; usage tracking requires a valid user ID supplied by the login screen.
@@ -44,7 +44,7 @@ While a website window is open, the main application saves a usage heartbeat eve
 ## Project files
 
 ```text
-version5_fixed.py       Login and registration entry point
+login.py                Login and registration entry point
 main.py                 Main application and usage statistics
 database.py             Shared SQLite setup and session recovery
 utils.py                Resource path helper and window utility
