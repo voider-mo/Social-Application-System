@@ -1011,7 +1011,7 @@ welcome_label.pack(side="bottom", pady=20)
 
 # ==================== BACKGROUND IMAGE ====================
 original_background_image = Image.open(
-    resource_path(f"{IMG_DIR}/dd.png")
+    resource_path(f"{IMG_DIR}/55.png")
 ).convert("RGBA")
 background_image = customtkinter.CTkImage(
     light_image=original_background_image,
